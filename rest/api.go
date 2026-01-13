@@ -376,6 +376,8 @@ func (h *handler) handlePostResync() error {
 				"regenerateSequences": regenerateSequences,
 				"collections":         resyncPostReqBody.Scope,
 				"reset":               reset,
+				"distributedMode":     h.db.Options.ImportOptions.DistributedResync,
+				"resyncPartitions":    h.db.Options.ImportOptions.ImportPartitions,
 			})
 			if err != nil {
 				return err

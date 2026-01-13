@@ -1159,7 +1159,8 @@ func getJavascriptTimeout(config *DbConfig) time.Duration {
 func newBaseImportOptions(config *DbConfig, serverless bool) *db.ImportOptions {
 	// Identify import options
 	importOptions := &db.ImportOptions{
-		BackupOldRev: base.ValDefault(config.ImportBackupOldRev, false),
+		BackupOldRev:      base.ValDefault(config.ImportBackupOldRev, false),
+		DistributedResync: base.ValDefault(config.DistributedResync, false),
 	}
 
 	if config.ImportPartitions == nil {

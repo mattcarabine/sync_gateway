@@ -26,6 +26,7 @@ import (
 
 const (
 	CBGTIndexTypeSyncGatewayImport    = "syncGateway-import-"
+	CBGTIndexTypeSyncGatewayResync    = "syncGateway-resync-"
 	DefaultImportPartitions           = 16
 	DefaultImportPartitionsServerless = 6
 	CBGTCfgIndexDefs                  = SyncDocPrefix + "cfgindexDefs"
@@ -722,4 +723,177 @@ func (meh *sgMgrEventHandlers) OnFeedError(_ string, r cbgt.Feed, feedErr error)
 		}
 		dcpFeed.NotifyMgrOnClose()
 	}
+}
+
+// ========================================
+// Resync Sharded DCP Feed
+// ========================================
+
+// StartShardedResyncDCPFeed initializes and starts a CBGT Manager for distributed resync.
+// Similar to StartShardedDCPFeed but uses resync-specific index type.
+func StartShardedResyncDCPFeed(ctx context.Context, dbName string, configGroup string, uuid string, heartbeater Heartbeater, bucket Bucket, spec BucketSpec, scope string, collections []string, numPartitions uint16, cfg cbgt.Cfg, resyncID string, destKey string) (*CbgtContext, error) {
+	// Ensure we don't try to start collections-enabled feed if there are any pre-collection SG nodes in the cluster.
+	minVersion, err := getMinNodeVersion(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get minimum node version in cluster: %w", err)
+	}
+	if minVersion.Less(firstVersionToSupportCollections) {
+		if len(collections) > 0 {
+			return nil, fmt.Errorf("cannot start DCP feed on non-default collection with legacy nodes present in the cluster")
+		}
+	}
+
+	cbgtContext, err := initCBGTManager(ctx, bucket, spec, cfg, uuid, dbName)
+	if err != nil {
+		return nil, err
+	}
+
+	// Add logging info before passing ctx down
+	ctx = CorrelationIDLogCtx(ctx, DCPResyncFeedID)
+
+	// Start Manager. Registers this node in the cfg
+	err = cbgtContext.StartResyncManager(ctx, dbName, configGroup, bucket, scope, collections, numPartitions, resyncID, destKey)
+	if err != nil {
+		return nil, err
+	}
+
+	// Register heartbeat listener to trigger removal from cfg when other SG nodes stop sending heartbeats
+	listener, err := registerHeartbeatListener(ctx, heartbeater, cbgtContext)
+	if err != nil {
+		return nil, err
+	}
+
+	cbgtContext.heartbeater = heartbeater
+	cbgtContext.heartbeatListener = listener
+
+	return cbgtContext, nil
+}
+
+// StartResyncManager registers this node with cbgt for resync and creates the resync index.
+func (c *CbgtContext) StartResyncManager(ctx context.Context, dbName string, configGroup string, bucket Bucket, scope string, collections []string, numPartitions uint16, resyncID string, destKey string) error {
+	registerType := cbgt.NODE_DEFS_WANTED
+	if err := c.Manager.Start(registerType); err != nil {
+		ErrorfCtx(ctx, "cbgt Manager start for resync failed: %v", err)
+		return err
+	}
+
+	// Add the resync index definition
+	err := createCBGTResyncIndex(ctx, c, dbName, configGroup, bucket, scope, collections, numPartitions, resyncID, destKey)
+	if err != nil {
+		if strings.Contains(err.Error(), "an index with the same name already exists") {
+			InfofCtx(ctx, KeyCluster, "Duplicate cbgt resync index detected during index creation (concurrent creation), using existing")
+		} else if strings.Contains(err.Error(), "concurrent index definition update") {
+			InfofCtx(ctx, KeyCluster, "Resync index update failed due to concurrent update, using existing")
+		} else {
+			ErrorfCtx(ctx, "cbgt resync index creation failed: %v", err)
+			return err
+		}
+	}
+
+	return nil
+}
+
+// GenerateResyncIndexName generates a unique index name for resync based on dbName and resyncID.
+func GenerateResyncIndexName(dbName string, resyncID string) string {
+	// Index names *must* start with a letter
+	return fmt.Sprintf("resync0x%x_%s", Crc32cHash([]byte(dbName)), resyncID[:8])
+}
+
+// createCBGTResyncIndex creates a CBGT index definition for resync.
+func createCBGTResyncIndex(ctx context.Context, c *CbgtContext, dbName string, configGroupID string, bucket Bucket, scope string, collections []string, numPartitions uint16, resyncID string, destKey string) error {
+	sourceType := SOURCE_DCP_SG
+
+	sourceParams, err := cbgtFeedParams(ctx, scope, collections, dbName)
+	if err != nil {
+		return err
+	}
+
+	indexParams, err := cbgtIndexParams(destKey)
+	if err != nil {
+		return err
+	}
+
+	vbNo, err := bucket.GetMaxVbno()
+	if err != nil {
+		return errors.Wrapf(err, "Unable to retrieve maxVbNo for bucket %s", MD(bucket.GetName()).Redact())
+	}
+
+	// Calculate partitionsPerPIndex required to hit target partitions
+	if numPartitions == 0 || numPartitions > vbNo {
+		numPartitions = DefaultImportPartitions
+	}
+
+	partitionsPerPIndex := vbNo / numPartitions
+
+	planParams := cbgt.PlanParams{
+		MaxPartitionsPerPIndex: int(partitionsPerPIndex),
+		NumReplicas:            0, // No replicas required for SG sharded feed
+	}
+
+	indexName := GenerateResyncIndexName(dbName, resyncID)
+	InfofCtx(ctx, KeyDCP, "Creating cbgt resync index %q for db %q, resyncID %q", indexName, MD(dbName), resyncID)
+
+	// Index types are namespaced by configGroupID
+	indexType := CBGTIndexTypeSyncGatewayResync + configGroupID
+	err = c.Manager.CreateIndex(
+		sourceType,   // sourceType
+		c.sourceName, // bucket name
+		c.sourceUUID, // bucket UUID
+		sourceParams, // sourceParams
+		indexType,    // indexType
+		indexName,    // indexName
+		indexParams,  // indexParams
+		planParams,   // planParams
+		"",           // prevIndexUUID - no previous for resync
+	)
+	c.Manager.Kick("NewResyncIndexCreated")
+
+	InfofCtx(ctx, KeyDCP, "Initialized sharded resync DCP feed %s with %d partitions.", indexName, numPartitions)
+	return err
+}
+
+// ========================================
+// Resync Dest Factory Storage
+// ========================================
+
+// ResyncDestFactoryFunc is a function that creates a cbgt.Dest for resync processing
+type ResyncDestFactoryFunc = func(rollback func()) (cbgt.Dest, error)
+
+var resyncDestFactories = make(map[string]ResyncDestFactoryFunc)
+var resyncDestFactoriesLock sync.Mutex
+
+// ResyncDestKey generates a unique key for resync dest retrieval based on dbName and resyncID
+func ResyncDestKey(dbName string, resyncID string) string {
+	return fmt.Sprintf("%s_resync_%s", dbName, resyncID)
+}
+
+// StoreResyncDestFactory stores a factory function to create a cbgt.Dest object for resync.
+func StoreResyncDestFactory(ctx context.Context, destKey string, dest ResyncDestFactoryFunc) {
+	resyncDestFactoriesLock.Lock()
+	_, ok := resyncDestFactories[destKey]
+
+	// We don't expect duplicate destKey registration - log a warning if it already exists
+	if ok {
+		WarnfCtx(ctx, "destKey %s already exists in resyncDestFactories - new value will replace the existing dest", destKey)
+	}
+	resyncDestFactories[destKey] = dest
+	resyncDestFactoriesLock.Unlock()
+}
+
+// FetchResyncDestFactory retrieves a resync dest factory by its key.
+func FetchResyncDestFactory(destKey string) (ResyncDestFactoryFunc, error) {
+	resyncDestFactoriesLock.Lock()
+	defer resyncDestFactoriesLock.Unlock()
+	listener, ok := resyncDestFactories[destKey]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return listener, nil
+}
+
+// RemoveResyncDestFactory removes a resync dest factory by its key.
+func RemoveResyncDestFactory(destKey string) {
+	resyncDestFactoriesLock.Lock()
+	delete(resyncDestFactories, destKey)
+	resyncDestFactoriesLock.Unlock()
 }

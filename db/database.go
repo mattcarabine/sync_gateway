@@ -292,8 +292,9 @@ type WarningThresholds struct {
 
 // Options associated with the import of documents not written by Sync Gateway
 type ImportOptions struct {
-	BackupOldRev     bool   // Create temporary backup of old revision body when available
-	ImportPartitions uint16 // Number of partitions for import
+	BackupOldRev      bool   // Create temporary backup of old revision body when available
+	ImportPartitions  uint16 // Number of partitions for import
+	DistributedResync bool   // Enable distributed resync across cluster nodes (EE only)
 }
 
 // Represents a simulated CouchDB database. A new instance is created for each HTTP request,
