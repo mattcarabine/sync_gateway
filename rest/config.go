@@ -152,6 +152,7 @@ type DbConfig struct {
 	ImportPartitions                 *uint16                          `json:"import_partitions,omitempty"`     // Number of partitions for import sharding.  Impacts the total DCP concurrency for import
 	ImportFilter                     *string                          `json:"import_filter,omitempty"`         // The import filter applied to import operations in the _default scope and collection
 	ImportBackupOldRev               *bool                            `json:"import_backup_old_rev,omitempty"` // Whether import should attempt to create a temporary backup of the previous revision body, when available.
+	DistributedResync                *bool                            `json:"distributed_resync,omitempty"`    // Enable distributed resync across cluster nodes (EE only)
 	EventHandlers                    *EventHandlerConfig              `json:"event_handlers,omitempty"`        // Event handlers (webhook)
 	FeedType                         string                           `json:"feed_type,omitempty"`             // Feed type - "DCP" only, "TAP" is ignored
 	AllowEmptyPassword               *bool                            `json:"allow_empty_password,omitempty"`  // Allow empty passwords?  Defaults to false
@@ -877,6 +878,15 @@ func (dbConfig *DbConfig) validateVersion(ctx context.Context, isEnterpriseEditi
 			multiError = multiError.Append(fmt.Errorf("Invalid configuration - import_partitions set, but import_docs disabled"))
 		} else if *dbConfig.ImportPartitions < 1 || *dbConfig.ImportPartitions > 1024 {
 			multiError = multiError.Append(fmt.Errorf(rangeValueErrorMsg, "import_partitions", "1-1024"))
+		}
+	}
+
+	if dbConfig.DistributedResync != nil && *dbConfig.DistributedResync {
+		if !isEnterpriseEdition {
+			base.WarnfCtx(ctx, eeOnlyWarningMsg, "distributed_resync", true, false)
+			dbConfig.DistributedResync = nil
+		} else if !dbConfig.UseXattrs() {
+			multiError = multiError.Append(fmt.Errorf("Invalid configuration - distributed_resync enabled, but enable_shared_bucket_access not enabled"))
 		}
 	}
 

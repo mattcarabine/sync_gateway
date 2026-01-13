@@ -34,6 +34,10 @@ type ResyncManagerDCP struct {
 	ResyncedCollections map[string][]string
 	resyncCollectionInfo
 	lock sync.RWMutex
+
+	// Distributed mode fields
+	distributedMode bool
+	resyncListener  *resyncListener
 }
 
 // resyncCollectionInfo contains information on collections included on resync run, populated in init() and used in Run()
@@ -64,6 +68,11 @@ func (r *ResyncManagerDCP) Init(ctx context.Context, options map[string]any, clu
 	db := options["database"].(*Database)
 	resyncCollections := options["collections"].(ResyncCollections)
 
+	// Check for distributed mode option
+	if distributedMode, ok := options["distributedMode"].(bool); ok {
+		r.distributedMode = distributedMode
+	}
+
 	// Get collectionIds and store in manager for use in DCP client later
 	collectionIDs, hasAllCollections, collectionNames, err := getCollectionIdsAndNames(db, resyncCollections)
 	if err != nil {
@@ -92,7 +101,11 @@ func (r *ResyncManagerDCP) Init(ctx context.Context, options map[string]any, clu
 		// use the resync ID from the status doc to resume
 		r.ResyncID = statusDoc.ResyncID
 		r.SetStatus(statusDoc.DocsChanged, statusDoc.DocsProcessed)
-		base.InfofCtx(ctx, base.KeyAll, "Resync: Resuming resync with ID: %q", r.ResyncID)
+		modeStr := "single-node"
+		if r.distributedMode {
+			modeStr = "distributed"
+		}
+		base.InfofCtx(ctx, base.KeyAll, "Resync: Resuming %s resync with ID: %q", modeStr, r.ResyncID)
 		return nil
 	}
 
@@ -101,11 +114,24 @@ func (r *ResyncManagerDCP) Init(ctx context.Context, options map[string]any, clu
 		return err
 	}
 	r.ResyncID = newID.String()
-	base.InfofCtx(ctx, base.KeyAll, "Resync: Running new resync process with ID: %q - %s", r.ResyncID, resetMsg)
+	modeStr := "single-node"
+	if r.distributedMode {
+		modeStr = "distributed"
+	}
+	base.InfofCtx(ctx, base.KeyAll, "Resync: Running new %s resync process with ID: %q - %s", modeStr, r.ResyncID, resetMsg)
 	return nil
 }
 
 func (r *ResyncManagerDCP) Run(ctx context.Context, options map[string]any, persistClusterStatusCallback updateStatusCallbackFunc, terminator *base.SafeTerminator) error {
+	// Check distributed mode and delegate accordingly
+	if r.distributedMode {
+		return r.runDistributed(ctx, options, persistClusterStatusCallback, terminator)
+	}
+	return r.runSingleNode(ctx, options, persistClusterStatusCallback, terminator)
+}
+
+// runSingleNode runs resync on a single node (original behavior)
+func (r *ResyncManagerDCP) runSingleNode(ctx context.Context, options map[string]any, persistClusterStatusCallback updateStatusCallbackFunc, terminator *base.SafeTerminator) error {
 	db := options["database"].(*Database)
 	regenerateSequences := options["regenerateSequences"].(bool)
 	resyncCollections := options["collections"].(ResyncCollections)
@@ -286,6 +312,126 @@ func (r *ResyncManagerDCP) Run(ctx context.Context, options map[string]any, pers
 	return nil
 }
 
+// runDistributed runs resync in distributed mode using CBGT for partition distribution
+func (r *ResyncManagerDCP) runDistributed(ctx context.Context, options map[string]any, persistClusterStatusCallback updateStatusCallbackFunc, terminator *base.SafeTerminator) error {
+	db := options["database"].(*Database)
+	regenerateSequences := options["regenerateSequences"].(bool)
+	resyncCollections := options["collections"].(ResyncCollections)
+
+	var numPartitions uint16
+	if partitions, ok := options["resyncPartitions"].(uint16); ok && partitions > 0 {
+		numPartitions = partitions
+	} else {
+		numPartitions = db.Options.ImportOptions.ImportPartitions
+	}
+
+	resyncLoggingID := "DistributedResync: " + r.ResyncID
+
+	persistClusterStatus := func() {
+		err := persistClusterStatusCallback(ctx)
+		if err != nil {
+			base.WarnfCtx(ctx, "[%s] Failed to persist cluster status on-demand for resync operation: %v", resyncLoggingID, err)
+		}
+	}
+	defer persistClusterStatus()
+
+	defer atomic.CompareAndSwapUint32(&db.State, DBResyncing, DBOffline)
+
+	// Register the resync PIndex implementation for this config group
+	RegisterResyncPindexImpl(ctx, db.Options.GroupID)
+
+	// Create and start the resync listener
+	checkpointPrefix := db.MetadataKeys.DCPCheckpointPrefix(db.Options.GroupID)
+	r.resyncListener = NewResyncListener(ctx, checkpointPrefix, db.DatabaseContext, r.ResyncID, regenerateSequences)
+
+	base.InfofCtx(ctx, base.KeyAll, "[%s] Starting distributed resync with %d partitions", resyncLoggingID, numPartitions)
+
+	err := r.resyncListener.StartResyncFeed(db.DatabaseContext, r.collectionIDs, numPartitions)
+	if err != nil {
+		base.WarnfCtx(ctx, "[%s] Failed to start distributed resync DCP feed: %v", resyncLoggingID, err)
+		return err
+	}
+
+	// Wait for termination signal (distributed resync runs continuously until stopped)
+	// Unlike single-node resync which is one-shot, distributed resync relies on
+	// periodic status updates from all nodes to track progress
+	<-terminator.Done()
+
+	base.InfofCtx(ctx, base.KeyAll, "[%s] Terminator closed. Stopping distributed resync.", resyncLoggingID)
+
+	// Stop the resync listener
+	r.resyncListener.Stop()
+
+	// Update local stats from the listener
+	r.DocsProcessed.Add(r.resyncListener.GetDocsProcessed())
+	r.DocsChanged.Add(r.resyncListener.GetDocsChanged())
+
+	base.InfofCtx(ctx, base.KeyAll, "[%s] Distributed resync stopped. Local node processed: %d docs, changed: %d docs",
+		resyncLoggingID, r.resyncListener.GetDocsProcessed(), r.resyncListener.GetDocsChanged())
+
+	// Perform post-resync operations (same as single-node)
+	if !db.UseViews() && ((regenerateSequences && resyncCollections == nil) || r.DocsChanged.Value() > 0) {
+		err := initializePrincipalDocsIndex(ctx, db)
+		if err != nil {
+			return err
+		}
+	}
+
+	if regenerateSequences && resyncCollections == nil {
+		var multiError *base.MultiError
+		for _, databaseCollection := range db.CollectionByID {
+			if updateErr := databaseCollection.updateAllPrincipalsSequences(ctx); updateErr != nil {
+				multiError = multiError.Append(updateErr)
+			}
+		}
+		if multiError.Len() > 0 {
+			return fmt.Errorf("Error updating principal sequences: %s", multiError.Error())
+		}
+	}
+
+	if r.DocsChanged.Value() > 0 {
+		endSeq, err := db.sequences.getSequence()
+		if err != nil {
+			return err
+		}
+
+		collectionNames := make(base.ScopeAndCollectionNames, 0)
+		for _, databaseCollection := range db.CollectionByID {
+			collectionNames = append(collectionNames, databaseCollection.ScopeAndCollectionName())
+		}
+		err = db.invalidateAllPrincipals(ctx, collectionNames, endSeq)
+		if err != nil {
+			return fmt.Errorf("Could not invalidate principal documents: %w", err)
+		}
+	}
+
+	// If we regenerated sequences, update syncInfo for all collections affected
+	if regenerateSequences {
+		updatedDsNames := make(map[base.ScopeAndCollectionName]struct{}, len(r.collectionIDs))
+		for _, collectionID := range r.collectionIDs {
+			dbc, ok := db.CollectionByID[collectionID]
+			if !ok {
+				base.WarnfCtx(ctx, "[%s] Completed distributed resync, but unable to update syncInfo for collection %v (not found)", resyncLoggingID, collectionID)
+				continue
+			}
+			if err := base.SetSyncInfoMetadataID(dbc.dataStore, db.DatabaseContext.Options.MetadataID); err != nil {
+				base.WarnfCtx(ctx, "[%s] Completed distributed resync, but unable to update syncInfo for collection %v: %v", resyncLoggingID, collectionID, err)
+			}
+			updatedDsNames[base.ScopeAndCollectionName{Scope: dbc.ScopeName, Collection: dbc.Name}] = struct{}{}
+		}
+		collectionsRequiringResync := make([]base.ScopeAndCollectionName, 0)
+		for _, dsName := range db.RequireResync {
+			_, ok := updatedDsNames[dsName]
+			if !ok {
+				collectionsRequiringResync = append(collectionsRequiringResync, dsName)
+			}
+		}
+		db.RequireResync = collectionsRequiringResync
+	}
+
+	return nil
+}
+
 func getCollectionIdsAndNames(db *Database, resyncCollections ResyncCollections) ([]uint32, bool, map[string][]string, error) {
 	collectionIDs := make([]uint32, 0)
 	var hasAllCollections bool
@@ -352,18 +498,33 @@ type ResyncManagerResponseDCP struct {
 	DocsChanged           int64               `json:"docs_changed"`
 	DocsProcessed         int64               `json:"docs_processed"`
 	CollectionsProcessing map[string][]string `json:"collections_processing,omitempty"`
+	DistributedMode       bool                `json:"distributed_mode,omitempty"`
+	LocalPartitions       int                 `json:"local_partitions,omitempty"`
 }
 
 func (r *ResyncManagerDCP) GetProcessStatus(status BackgroundManagerStatus) ([]byte, []byte, error) {
 	r.lock.RLock()
 	defer r.lock.RUnlock()
 
+	docsProcessed := r.DocsProcessed.Value()
+	docsChanged := r.DocsChanged.Value()
+	localPartitions := 0
+
+	// If running in distributed mode and listener is active, get stats from listener
+	if r.distributedMode && r.resyncListener != nil {
+		docsProcessed += r.resyncListener.GetDocsProcessed()
+		docsChanged += r.resyncListener.GetDocsChanged()
+		localPartitions = r.resyncListener.GetPartitionCount()
+	}
+
 	response := ResyncManagerResponseDCP{
 		BackgroundManagerStatus: status,
 		ResyncID:                r.ResyncID,
-		DocsChanged:             r.DocsChanged.Value(),
-		DocsProcessed:           r.DocsProcessed.Value(),
+		DocsChanged:             docsChanged,
+		DocsProcessed:           docsProcessed,
 		CollectionsProcessing:   r.ResyncedCollections,
+		DistributedMode:         r.distributedMode,
+		LocalPartitions:         localPartitions,
 	}
 
 	meta := ResyncManagerMeta{
